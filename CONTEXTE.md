@@ -219,14 +219,26 @@ Tous les logs de debug temporaires (`[DIAG-BACKEND]`, `[DIAG-FRONTEND]`, compteu
 * Causes indépendantes : jours travaillés, taux (NCR) et `Cost issue` peuvent coexister (le `Cost issue` n'est plus un repli exclusif).
 * Repli final `Cost issue (requires manual verification)` : seulement si un gap de Transfer Price existe au niveau projet sans consultant individuel qui l'explique.
 
-### Feuille KPI Dashboard (export)
-Feuille **"KPI Dashboard"** ajoutée automatiquement, générée par `_build_kpi_sheet` :
-1. **Synthèse mensuelle** : Cost ICB, Forecast, Gap signé, Working Days, Raw Cost, Nb Projets, Nb Consultants, ligne TOTAL.
-2. **Cumul par mois** : Cost ICB cumulé mois après mois (mois 1, mois 1+2, mois 1+2+3...), Forecast cumulé, Gap cumulé, % de progression.
-3. **Synthèse par projet** : triée par Cost ICB décroissant (Cost, Forecast, Gap, Gap %, Working Days, NCR moyen, Nb consultants).
-4. **Top 50 consultants** par Cost ICB.
-5. **Détail consultant par mois** : tableau croisé, colonne TOTAL.
-Palette cohérente avec le thème, formats numériques Excel natifs.
+### Feuille KPI Dashboard & Feuille Gap KPIs (export)
+1. **Feuille "KPI Dashboard"** :
+   * **Synthèse mensuelle** : Cost ICB, Forecast, Gap signé, Working Days, Raw Cost, Nb Projets, Nb Consultants, ligne TOTAL.
+   * **Cumul par mois** : Cost ICB cumulé mois après mois, Forecast cumulé, Gap cumulé, % de progression.
+   * **Synthèse par projet** : triée par Cost ICB décroissant (Cost, Forecast, Gap, Gap %, Working Days, NCR moyen, Nb consultants).
+   * **Top 50 consultants** par Cost ICB.
+   * **Détail consultant par mois** : tableau croisé, colonne TOTAL.
+2. **Feuille "Gap KPIs" (nouvelle feuille dédiée aux écarts)** :
+   Générée par `_build_gap_kpi_sheet` pour isoler et quantifier les 3 types d'écarts :
+   * **NCR Gap** : écart de taux consultant (|NCR_icb - NCR_fc| > tolérance).
+   * **SYNC Gap (Working Days)** : écart de jours travaillés (WD_icb != WD_fc).
+   * **Overtime Gap** : consultant avec présence d'heures supplémentaires (`has_overtime = True`) combiné à au moins un écart (NCR, WD ou Transfer Price).
+   * **Structure de la feuille** :
+     - *Section 1* : Synthèse mensuelle des écarts (Nb consultants actifs, Nb avec écarts, Taux d'écart %, Nb écarts NCR, Somme |Δ| NCR (€), Nb écarts WD, Somme |Δ| WD (Jours), Nb écarts Overtime, Total Transfer Price Gap (€), ligne TOTAL).
+     - *Section 2* : Répartition des écarts par Projet (Projet, Nom, EM Lead, Nb consultants avec écarts, décomptes par type, Gap Transfer Price (€), Catégorie dominante).
+     - *Section 3* : Détail ligne par ligne par consultant avec surlignages visuels distincts par type d'écart.
+3. **Contrôle d'export (Modal popup)** :
+   * Une case à cocher **"Generate KPI sheets (KPI Dashboard & Gap KPIs)"** a été ajoutée dans la modale d'export (cochée par défaut).
+   * Si désactivée, l'export Excel ne contient que la/les feuille(s) de données brutes, sans générer les deux onglets de KPI.
+   * Désactivée / grisée automatiquement lors du choix du format CSV (qui ne supporte qu'une seule table plate).
 
 ---
 

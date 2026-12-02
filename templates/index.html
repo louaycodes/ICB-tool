@@ -179,6 +179,15 @@
                         </label>
                     </div>
                 </div>
+                <div style="margin-top: 16px; margin-bottom: 8px;" id="export-kpi-group">
+                    <div
+                        style="font-weight: 600; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; color: var(--color-text-dim);">
+                        KPI Sheets</div>
+                    <label class="modal-checkbox-label">
+                        <input type="checkbox" id="export-include-kpi" checked>
+                        <span>Generate KPI sheets (KPI Dashboard &amp; Gap KPIs)</span>
+                    </label>
+                </div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn--close" onclick="closeExportModal()">Cancel</button>
@@ -1107,11 +1116,13 @@
             const includeRc = document.getElementById('export-raw-cost').checked;
             const includeComments = document.getElementById('export-include-comments').checked;
             const includeControlling = document.getElementById('export-controlling-comments').checked;
+            const includeKpi = document.getElementById('export-include-kpi') ? document.getElementById('export-include-kpi').checked : true;
 
             url += `include_working_days=${includeWd ? '1' : '0'}&`;
             url += `include_raw_cost=${includeRc ? '1' : '0'}&`;
             url += `include_comments=${includeComments ? '1' : '0'}&`;
             url += `include_controlling_comments=${includeControlling ? '1' : '0'}&`;
+            url += `include_kpi=${includeKpi ? '1' : '0'}&`;
 
             fetch(url)
                 .then(res => parseApiResponse(res))
@@ -1137,6 +1148,25 @@
                     });
                 });
         }
+
+        // Toggle KPI checkbox when format changes
+        document.querySelectorAll('input[name="export-format"]').forEach(radio => {
+            radio.addEventListener('change', (e) => {
+                const kpiGroup = document.getElementById('export-kpi-group');
+                const kpiChk = document.getElementById('export-include-kpi');
+                if (kpiGroup && kpiChk) {
+                    if (e.target.value === 'csv') {
+                        kpiChk.disabled = true;
+                        kpiGroup.style.opacity = '0.4';
+                        kpiGroup.style.pointerEvents = 'none';
+                    } else {
+                        kpiChk.disabled = false;
+                        kpiGroup.style.opacity = '1';
+                        kpiGroup.style.pointerEvents = 'auto';
+                    }
+                }
+            });
+        });
         // -- Reset / Unload --
         async function resetApp() {
             try {

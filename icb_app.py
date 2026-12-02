@@ -1469,6 +1469,7 @@ class ICBPipeline:
         include_working_days=False,
         include_raw_cost=False,
         include_controlling_comments=True,
+        include_kpi=True,
     ):
         import io
         from openpyxl import Workbook
@@ -1689,9 +1690,11 @@ class ICBPipeline:
                     ws.column_dimensions[get_column_letter(col_idx)].width = spec[2]
 
             # =================================================================
-            # KPI DASHBOARD SHEET
+            # KPI DASHBOARD & GAP KPIS SHEETS
             # =================================================================
-            self._build_kpi_sheet(wb, months_in_range, start_date, end_date, gap_tolerance)
+            if include_kpi:
+                self._build_kpi_sheet(wb, months_in_range, start_date, end_date, gap_tolerance)
+                self._build_gap_kpi_sheet(wb, months_in_range, start_date, end_date, gap_tolerance)
 
         buffer = io.BytesIO()
         wb.save(buffer)
@@ -2275,6 +2278,549 @@ class ICBPipeline:
         # Freeze the first row
         ws.freeze_panes = "A2"
 
+    def _build_gap_kpi_sheet(self, wb, months_in_range, start_date, end_date, gap_tolerance):
+        """Build the Gap KPIs sheet in the export workbook.
+
+        Focuses on the 3 gap categories:
+        1. NCR gap: rate discrepancy (|NCR_icb - NCR_fc| > gap_tolerance)
+        2. SYNC (working days) gap: working days discrepancy (WD_icb != WD_fc)
+        3. Overtime gap: overtime flag present with at least one gap (NCR, WD, or Transfer Price)
+
+        Sections:
+        1. Monthly Gap Summary
+        2. Gap Breakdown by Project
+        3. Detailed Consultant Gaps Breakdown
+        """
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+        from openpyxl.utils import get_column_letter
+
+        ws = wb.create_sheet(title="Gap KPIs")
+
+        # ---- Visual styling ----
+        title_font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+        section_font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
+        header_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        number_font = Font(name="Calibri", size=10)
+
+        dark_fill = PatternFill(start_color="1B2A4A", end_color="1B2A4A", fill_type="solid")
+        section_fill = PatternFill(start_color="2E4057", end_color="2E4057", fill_type="solid")
+        header_fill = PatternFill(start_color="3A5A8C", end_color="3A5A8C", fill_type="solid")
+        accent_fill = PatternFill(start_color="1A73E8", end_color="1A73E8", fill_type="solid")
+        light_row_fill = PatternFill(start_color="EBF0F7", end_color="EBF0F7", fill_type="solid")
+
+        ncr_gap_fill = PatternFill(start_color="FFEBEE", end_color="FFEBEE", fill_type="solid")  # soft red
+        ncr_gap_font = Font(name="Calibri", size=10, bold=True, color="B71C1C")
+        wd_gap_fill = PatternFill(start_color="FFF3E0", end_color="FFF3E0", fill_type="solid")   # soft orange
+        wd_gap_font = Font(name="Calibri", size=10, bold=True, color="E65100")
+        ot_gap_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")   # soft amber
+        ot_gap_font = Font(name="Calibri", size=10, bold=True, color="92400E")
+
+        negative_fill = PatternFill(start_color="FFEBEE", end_color="FFEBEE", fill_type="solid")
+        positive_fill = PatternFill(start_color="E8F5E9", end_color="E8F5E9", fill_type="solid")
+
+        center_align = Alignment(horizontal="center", vertical="center")
+        right_align = Alignment(horizontal="right", vertical="center")
+        left_align = Alignment(horizontal="left", vertical="center")
+
+        thin_border = Border(
+            left=Side(style="thin", color="B0BEC5"),
+            right=Side(style="thin", color="B0BEC5"),
+            top=Side(style="thin", color="B0BEC5"),
+            bottom=Side(style="thin", color="B0BEC5"),
+        )
+
+        num_fmt_money = '#,##0.00'
+        num_fmt_days = '#,##0.00'
+        num_fmt_int = '#,##0'
+        num_fmt_pct = '0.0%'
+
+        def _style_header_row(ws, row, col_start, col_end, fill=None):
+            f = fill or header_fill
+            for c in range(col_start, col_end + 1):
+                cell = ws.cell(row=row, column=c)
+                cell.font = header_font
+                cell.fill = f
+                cell.alignment = center_align
+                cell.border = thin_border
+
+        def _style_data_cell(ws, row, col, fmt=None, align=None, fill=None, font=None):
+            cell = ws.cell(row=row, column=col)
+            cell.font = font or number_font
+            cell.border = thin_border
+            if fmt:
+                cell.number_format = fmt
+            if align:
+                cell.alignment = align
+            else:
+                cell.alignment = right_align
+            if fill:
+                cell.fill = fill
+            return cell
+
+        def _write_section_title(ws, row, title, col_span=10):
+            cell = ws.cell(row=row, column=1, value=title)
+            cell.font = section_font
+            cell.fill = section_fill
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+            for c in range(1, col_span + 1):
+                ws.cell(row=row, column=c).fill = section_fill
+                ws.cell(row=row, column=c).border = thin_border
+
+        # ---- Collect gap statistics across months ----
+        monthly_gap_stats = {}
+        project_gap_stats = {}
+        consultant_gaps_detail = []
+
+        for month in months_in_range:
+            data = self.hierarchy_data(month_filter=month, start_date=start_date, end_date=end_date)
+            m_total_cons = 0
+            m_gap_cons_set = set()
+            m_ncr_cnt = 0
+            m_ncr_delta_sum = 0.0
+            m_wd_cnt = 0
+            m_wd_delta_sum = 0.0
+            m_ot_cnt = 0
+            m_tp_gap_sum = 0.0
+
+            for cc in data:
+                cc_proj = cc['cc_project_number']
+                proj_name = cc.get('project_name') or ""
+                norm_proj = ExpenditureItem._normalize_key(cc_proj)
+                em_name = cc.get('em_name') or getattr(self, "project_em_map", {}).get(norm_proj, "")
+
+                if cc_proj not in project_gap_stats:
+                    project_gap_stats[cc_proj] = {
+                        "name": proj_name,
+                        "em": em_name,
+                        "total_cons": set(),
+                        "gap_cons": set(),
+                        "ncr_cnt": 0,
+                        "ncr_delta_sum": 0.0,
+                        "wd_cnt": 0,
+                        "wd_delta_sum": 0.0,
+                        "ot_cnt": 0,
+                        "tp_gap_sum": 0.0,
+                    }
+                p_stats = project_gap_stats[cc_proj]
+
+                for cons in cc['consultants']:
+                    emp_id = cons['employee_id']
+                    m_total_cons += 1
+                    p_stats["total_cons"].add(emp_id)
+
+                    has_forecast = cons.get("source") in ("both", "forecast_only") or (
+                        cons.get("forecast_working_days", 0) > 0 or cons.get("forecast_bill_amount", 0) > 0 or cons.get("forecast_ncr", 0) > 0
+                    )
+
+                    ncr_icb = cons.get("ncr", 0.0) or 0.0
+                    ncr_fc = cons.get("forecast_ncr", 0.0) or 0.0
+                    ncr_delta = round(ncr_icb - ncr_fc, 2)
+                    is_ncr_gap = has_forecast and (abs(ncr_delta) > gap_tolerance)
+
+                    wd_icb = cons.get("working_days", 0.0) or 0.0
+                    wd_fc = cons.get("forecast_working_days", 0.0) or 0.0
+                    wd_delta = round(wd_icb - wd_fc, 2)
+                    is_wd_gap = has_forecast and (abs(wd_delta) > 1e-4)
+
+                    ba_icb = cons.get("total_bill_amount", 0.0) or 0.0
+                    ba_fc = cons.get("forecast_bill_amount", 0.0) or 0.0
+                    tp_gap = round(ba_icb - ba_fc, 2)
+                    is_tp_gap = has_forecast and (abs(tp_gap) > gap_tolerance)
+
+                    has_ot = cons.get("has_overtime", False)
+                    is_ot_gap = has_ot and (is_ncr_gap or is_wd_gap or is_tp_gap)
+
+                    has_any_gap = is_ncr_gap or is_wd_gap or is_ot_gap or is_tp_gap
+
+                    if has_any_gap:
+                        m_gap_cons_set.add(emp_id)
+                        p_stats["gap_cons"].add(emp_id)
+                        m_tp_gap_sum += tp_gap
+                        p_stats["tp_gap_sum"] += tp_gap
+
+                        gap_categories = []
+                        if is_ncr_gap:
+                            m_ncr_cnt += 1
+                            m_ncr_delta_sum += abs(ncr_delta)
+                            p_stats["ncr_cnt"] += 1
+                            p_stats["ncr_delta_sum"] += abs(ncr_delta)
+                            gap_categories.append("NCR")
+                        if is_wd_gap:
+                            m_wd_cnt += 1
+                            m_wd_delta_sum += abs(wd_delta)
+                            p_stats["wd_cnt"] += 1
+                            p_stats["wd_delta_sum"] += abs(wd_delta)
+                            gap_categories.append("SYNC (WD)")
+                        if is_ot_gap:
+                            m_ot_cnt += 1
+                            p_stats["ot_cnt"] += 1
+                            gap_categories.append("Overtime")
+                        if not gap_categories and is_tp_gap:
+                            gap_categories.append("Transfer Price")
+
+                        consultant_gaps_detail.append({
+                            "month": month,
+                            "cc_project_number": cc_proj,
+                            "project_name": proj_name,
+                            "em_name": em_name,
+                            "employee_id": emp_id,
+                            "name": cons.get("name") or "",
+                            "grade": cons.get("grade") or "",
+                            "has_overtime": has_ot,
+                            "gap_categories": ", ".join(gap_categories),
+                            "is_ncr_gap": is_ncr_gap,
+                            "is_wd_gap": is_wd_gap,
+                            "is_ot_gap": is_ot_gap,
+                            "is_tp_gap": is_tp_gap,
+                            "ncr_icb": ncr_icb,
+                            "ncr_fc": ncr_fc,
+                            "ncr_delta": ncr_delta,
+                            "wd_icb": wd_icb,
+                            "wd_fc": wd_fc,
+                            "wd_delta": wd_delta,
+                            "ba_icb": ba_icb,
+                            "ba_fc": ba_fc,
+                            "tp_gap": tp_gap,
+                        })
+
+            monthly_gap_stats[month] = {
+                "total_cons": m_total_cons,
+                "gap_cons_count": len(m_gap_cons_set),
+                "gap_rate": (len(m_gap_cons_set) / m_total_cons) if m_total_cons > 0 else 0.0,
+                "ncr_cnt": m_ncr_cnt,
+                "ncr_delta_sum": round(m_ncr_delta_sum, 2),
+                "wd_cnt": m_wd_cnt,
+                "wd_delta_sum": round(m_wd_delta_sum, 2),
+                "ot_cnt": m_ot_cnt,
+                "tp_gap_sum": round(m_tp_gap_sum, 2),
+            }
+
+        # ================================================================
+        # SECTION 0: MAIN TITLE
+        # ================================================================
+        row = 1
+        title_cell = ws.cell(row=row, column=1, value="GAP ANALYSIS & KPIs DASHBOARD — ICB Analysis")
+        title_cell.font = title_font
+        title_cell.fill = dark_fill
+        for c in range(1, 11):
+            ws.cell(row=row, column=c).fill = dark_fill
+        row += 1
+
+        period_label = ""
+        if start_date and end_date:
+            period_label = f"Period: {start_date} to {end_date}"
+        elif months_in_range:
+            period_label = f"Months: {months_in_range[0]} to {months_in_range[-1]}"
+        sub_text = f"{period_label} | Gap Tolerance: ±{gap_tolerance:.2f}"
+        sub_cell = ws.cell(row=row, column=1, value=sub_text)
+        sub_cell.font = Font(name="Calibri", size=10, italic=True, color="8899AA")
+        sub_cell.fill = dark_fill
+        for c in range(1, 11):
+            ws.cell(row=row, column=c).fill = dark_fill
+        row += 2
+
+        # ================================================================
+        # SECTION 1: MONTHLY GAP SUMMARY
+        # ================================================================
+        _write_section_title(ws, row, "1. MONTHLY GAP SUMMARY (NCR, SYNC / Working Days, Overtime)", 10)
+        row += 1
+        headers_s1 = [
+            "Month", "Active Consultants", "Consultants with Gaps", "Gap Rate %",
+            "NCR Gap Count", "NCR Gap Total |Δ| (€)",
+            "Sync (WD) Gap Count", "Sync (WD) Gap Total |Δ| (Days)",
+            "Overtime Gap Count", "Total Transfer Price Gap (€)"
+        ]
+        for c, h in enumerate(headers_s1, 1):
+            ws.cell(row=row, column=c, value=h)
+        _style_header_row(ws, row, 1, len(headers_s1))
+        row += 1
+
+        for m in months_in_range:
+            ms = monthly_gap_stats.get(m, {})
+            ws.cell(row=row, column=1, value=m)
+            _style_data_cell(ws, row, 1, align=center_align)
+
+            ws.cell(row=row, column=2, value=ms.get("total_cons", 0))
+            _style_data_cell(ws, row, 2, fmt=num_fmt_int, align=center_align)
+
+            ws.cell(row=row, column=3, value=ms.get("gap_cons_count", 0))
+            _style_data_cell(ws, row, 3, fmt=num_fmt_int, align=center_align)
+
+            ws.cell(row=row, column=4, value=ms.get("gap_rate", 0.0))
+            _style_data_cell(ws, row, 4, fmt=num_fmt_pct, align=center_align)
+
+            # NCR Gap Count
+            ncr_cnt = ms.get("ncr_cnt", 0)
+            ws.cell(row=row, column=5, value=ncr_cnt)
+            fill_ncr = ncr_gap_fill if ncr_cnt > 0 else None
+            font_ncr = ncr_gap_font if ncr_cnt > 0 else None
+            _style_data_cell(ws, row, 5, fmt=num_fmt_int, align=center_align, fill=fill_ncr, font=font_ncr)
+
+            # NCR Total Δ
+            ws.cell(row=row, column=6, value=ms.get("ncr_delta_sum", 0.0))
+            _style_data_cell(ws, row, 6, fmt=num_fmt_money)
+
+            # WD Gap Count
+            wd_cnt = ms.get("wd_cnt", 0)
+            ws.cell(row=row, column=7, value=wd_cnt)
+            fill_wd = wd_gap_fill if wd_cnt > 0 else None
+            font_wd = wd_gap_font if wd_cnt > 0 else None
+            _style_data_cell(ws, row, 7, fmt=num_fmt_int, align=center_align, fill=fill_wd, font=font_wd)
+
+            # WD Total Δ
+            ws.cell(row=row, column=8, value=ms.get("wd_delta_sum", 0.0))
+            _style_data_cell(ws, row, 8, fmt=num_fmt_days)
+
+            # Overtime Gap Count
+            ot_cnt = ms.get("ot_cnt", 0)
+            ws.cell(row=row, column=9, value=ot_cnt)
+            fill_ot = ot_gap_fill if ot_cnt > 0 else None
+            font_ot = ot_gap_font if ot_cnt > 0 else None
+            _style_data_cell(ws, row, 9, fmt=num_fmt_int, align=center_align, fill=fill_ot, font=font_ot)
+
+            # Total Transfer Price Gap
+            tp_gap = ms.get("tp_gap_sum", 0.0)
+            ws.cell(row=row, column=10, value=tp_gap)
+            fill_tp = negative_fill if tp_gap < -gap_tolerance else (positive_fill if tp_gap > gap_tolerance else None)
+            _style_data_cell(ws, row, 10, fmt=num_fmt_money, fill=fill_tp)
+
+            row += 1
+
+        # TOTAL Row for Section 1
+        ws.cell(row=row, column=1, value="TOTAL")
+        _style_data_cell(ws, row, 1, align=center_align, fill=accent_fill)
+        ws.cell(row=row, column=1).font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        for c in range(2, 11):
+            ws.cell(row=row, column=c).fill = accent_fill
+            ws.cell(row=row, column=c).font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            ws.cell(row=row, column=c).border = thin_border
+            ws.cell(row=row, column=c).alignment = right_align
+
+        tot_cons = sum(ms.get("total_cons", 0) for ms in monthly_gap_stats.values())
+        tot_gap_cons = sum(ms.get("gap_cons_count", 0) for ms in monthly_gap_stats.values())
+        overall_gap_rate = (tot_gap_cons / tot_cons) if tot_cons > 0 else 0.0
+        tot_ncr_cnt = sum(ms.get("ncr_cnt", 0) for ms in monthly_gap_stats.values())
+        tot_ncr_delta = sum(ms.get("ncr_delta_sum", 0.0) for ms in monthly_gap_stats.values())
+        tot_wd_cnt = sum(ms.get("wd_cnt", 0) for ms in monthly_gap_stats.values())
+        tot_wd_delta = sum(ms.get("wd_delta_sum", 0.0) for ms in monthly_gap_stats.values())
+        tot_ot_cnt = sum(ms.get("ot_cnt", 0) for ms in monthly_gap_stats.values())
+        tot_tp_gap = sum(ms.get("tp_gap_sum", 0.0) for ms in monthly_gap_stats.values())
+
+        ws.cell(row=row, column=2, value=tot_cons).alignment = center_align
+        ws.cell(row=row, column=3, value=tot_gap_cons).alignment = center_align
+        ws.cell(row=row, column=4, value=overall_gap_rate).number_format = num_fmt_pct
+        ws.cell(row=row, column=4).alignment = center_align
+        ws.cell(row=row, column=5, value=tot_ncr_cnt).alignment = center_align
+        ws.cell(row=row, column=6, value=round(tot_ncr_delta, 2)).number_format = num_fmt_money
+        ws.cell(row=row, column=7, value=tot_wd_cnt).alignment = center_align
+        ws.cell(row=row, column=8, value=round(tot_wd_delta, 2)).number_format = num_fmt_days
+        ws.cell(row=row, column=9, value=tot_ot_cnt).alignment = center_align
+        ws.cell(row=row, column=10, value=round(tot_tp_gap, 2)).number_format = num_fmt_money
+        row += 2
+
+        # ================================================================
+        # SECTION 2: GAP SUMMARY BY PROJECT
+        # ================================================================
+        _write_section_title(ws, row, "2. GAP BREAKDOWN BY PROJECT (all periods)", 9)
+        row += 1
+        headers_s2 = [
+            "CC Project Number", "Project Name", "EM Lead",
+            "Consultants with Gaps", "NCR Gap Count", "Sync (WD) Gap Count",
+            "Overtime Gap Count", "Total Project TP Gap (€)", "Main Gap Category"
+        ]
+        for c, h in enumerate(headers_s2, 1):
+            ws.cell(row=row, column=c, value=h)
+        _style_header_row(ws, row, 1, len(headers_s2))
+        row += 1
+
+        # Sort projects by consultants with gaps desc, then by absolute TP gap desc
+        sorted_projects = sorted(
+            project_gap_stats.items(),
+            key=lambda x: (len(x[1]["gap_cons"]), abs(x[1]["tp_gap_sum"])),
+            reverse=True
+        )
+
+        project_rows_written = 0
+        for proj_key, ps in sorted_projects:
+            nb_gaps = len(ps["gap_cons"])
+            if nb_gaps == 0 and abs(ps["tp_gap_sum"]) < 1e-4:
+                continue
+
+            cats = []
+            if ps["ncr_cnt"] > 0: cats.append(f"NCR ({ps['ncr_cnt']})")
+            if ps["wd_cnt"] > 0: cats.append(f"SYNC ({ps['wd_cnt']})")
+            if ps["ot_cnt"] > 0: cats.append(f"Overtime ({ps['ot_cnt']})")
+            main_cat = ", ".join(cats) if cats else "Transfer Price"
+
+            ws.cell(row=row, column=1, value=proj_key)
+            _style_data_cell(ws, row, 1, align=left_align)
+
+            ws.cell(row=row, column=2, value=ps["name"])
+            _style_data_cell(ws, row, 2, align=left_align)
+
+            ws.cell(row=row, column=3, value=ps["em"])
+            _style_data_cell(ws, row, 3, align=left_align)
+
+            ws.cell(row=row, column=4, value=nb_gaps)
+            _style_data_cell(ws, row, 4, fmt=num_fmt_int, align=center_align)
+
+            ws.cell(row=row, column=5, value=ps["ncr_cnt"])
+            f_ncr = ncr_gap_fill if ps["ncr_cnt"] > 0 else None
+            _style_data_cell(ws, row, 5, fmt=num_fmt_int, align=center_align, fill=f_ncr)
+
+            ws.cell(row=row, column=6, value=ps["wd_cnt"])
+            f_wd = wd_gap_fill if ps["wd_cnt"] > 0 else None
+            _style_data_cell(ws, row, 6, fmt=num_fmt_int, align=center_align, fill=f_wd)
+
+            ws.cell(row=row, column=7, value=ps["ot_cnt"])
+            f_ot = ot_gap_fill if ps["ot_cnt"] > 0 else None
+            _style_data_cell(ws, row, 7, fmt=num_fmt_int, align=center_align, fill=f_ot)
+
+            tp_proj = round(ps["tp_gap_sum"], 2)
+            ws.cell(row=row, column=8, value=tp_proj)
+            f_tp = negative_fill if tp_proj < -gap_tolerance else (positive_fill if tp_proj > gap_tolerance else None)
+            _style_data_cell(ws, row, 8, fmt=num_fmt_money, fill=f_tp)
+
+            ws.cell(row=row, column=9, value=main_cat)
+            _style_data_cell(ws, row, 9, align=left_align)
+
+            if (row % 2) == 0:
+                for c in range(1, 10):
+                    if ws.cell(row=row, column=c).fill == PatternFill():
+                        ws.cell(row=row, column=c).fill = light_row_fill
+
+            row += 1
+            project_rows_written += 1
+
+        if project_rows_written == 0:
+            ws.cell(row=row, column=1, value="No projects with gaps detected.")
+            _style_data_cell(ws, row, 1, align=left_align)
+            for c in range(2, 10):
+                _style_data_cell(ws, row, c)
+            row += 1
+
+        row += 1
+
+        # ================================================================
+        # SECTION 3: CONSULTANT GAP DETAILS
+        # ================================================================
+        _write_section_title(ws, row, "3. DETAILED CONSULTANT GAPS (Line by Line)", 17)
+        row += 1
+        headers_s3 = [
+            "Month", "CC Project Number", "Project Name", "Employee ID", "Consultant Name",
+            "Grade", "Overtime?", "Gap Category",
+            "ICB NCR", "Forecast NCR", "NCR Δ (€)",
+            "ICB Working Days", "Forecast Working Days", "WD Δ (Days)",
+            "ICB Transfer Price", "Forecast Transfer Price", "Transfer Price Gap (€)"
+        ]
+        for c, h in enumerate(headers_s3, 1):
+            ws.cell(row=row, column=c, value=h)
+        _style_header_row(ws, row, 1, len(headers_s3))
+        row += 1
+
+        if not consultant_gaps_detail:
+            ws.cell(row=row, column=1, value="No consultant gaps detected for this period.")
+            _style_data_cell(ws, row, 1, align=left_align)
+            for c in range(2, len(headers_s3) + 1):
+                _style_data_cell(ws, row, c)
+            row += 1
+        else:
+            for item in consultant_gaps_detail:
+                ws.cell(row=row, column=1, value=item["month"])
+                _style_data_cell(ws, row, 1, align=center_align)
+
+                ws.cell(row=row, column=2, value=item["cc_project_number"])
+                _style_data_cell(ws, row, 2, align=left_align)
+
+                ws.cell(row=row, column=3, value=item["project_name"])
+                _style_data_cell(ws, row, 3, align=left_align)
+
+                ws.cell(row=row, column=4, value=item["employee_id"])
+                _style_data_cell(ws, row, 4, align=left_align)
+
+                ws.cell(row=row, column=5, value=item["name"])
+                _style_data_cell(ws, row, 5, align=left_align)
+
+                ws.cell(row=row, column=6, value=item["grade"])
+                _style_data_cell(ws, row, 6, align=center_align)
+
+                # Overtime?
+                ot_text = "YES" if item["has_overtime"] else "No"
+                ot_fill = ot_gap_fill if item["has_overtime"] else None
+                ot_f = ot_gap_font if item["has_overtime"] else None
+                ws.cell(row=row, column=7, value=ot_text)
+                _style_data_cell(ws, row, 7, align=center_align, fill=ot_fill, font=ot_f)
+
+                # Gap Category
+                ws.cell(row=row, column=8, value=item["gap_categories"])
+                _style_data_cell(ws, row, 8, align=left_align)
+
+                # NCR
+                ws.cell(row=row, column=9, value=item["ncr_icb"])
+                _style_data_cell(ws, row, 9, fmt=num_fmt_money)
+
+                ws.cell(row=row, column=10, value=item["ncr_fc"])
+                _style_data_cell(ws, row, 10, fmt=num_fmt_money)
+
+                ws.cell(row=row, column=11, value=item["ncr_delta"])
+                ncr_f = ncr_gap_fill if item["is_ncr_gap"] else None
+                _style_data_cell(ws, row, 11, fmt=num_fmt_money, fill=ncr_f)
+
+                # Working Days
+                ws.cell(row=row, column=12, value=item["wd_icb"])
+                _style_data_cell(ws, row, 12, fmt=num_fmt_days)
+
+                ws.cell(row=row, column=13, value=item["wd_fc"])
+                _style_data_cell(ws, row, 13, fmt=num_fmt_days)
+
+                ws.cell(row=row, column=14, value=item["wd_delta"])
+                wd_f = wd_gap_fill if item["is_wd_gap"] else None
+                _style_data_cell(ws, row, 14, fmt=num_fmt_days, fill=wd_f)
+
+                # Transfer Price
+                ws.cell(row=row, column=15, value=item["ba_icb"])
+                _style_data_cell(ws, row, 15, fmt=num_fmt_money)
+
+                ws.cell(row=row, column=16, value=item["ba_fc"])
+                _style_data_cell(ws, row, 16, fmt=num_fmt_money)
+
+                tp_g = item["tp_gap"]
+                ws.cell(row=row, column=17, value=tp_g)
+                tp_f = negative_fill if tp_g < -gap_tolerance else (positive_fill if tp_g > gap_tolerance else None)
+                _style_data_cell(ws, row, 17, fmt=num_fmt_money, fill=tp_f)
+
+                if (row % 2) == 0:
+                    for c in range(1, 18):
+                        if ws.cell(row=row, column=c).fill == PatternFill():
+                            ws.cell(row=row, column=c).fill = light_row_fill
+
+                row += 1
+
+        # Column widths for Gap KPIs sheet
+        col_widths = {
+            'A': 14,  # Month
+            'B': 22,  # CC Project Number
+            'C': 34,  # Project Name
+            'D': 16,  # Employee ID
+            'E': 28,  # Consultant Name
+            'F': 12,  # Grade
+            'G': 14,  # Overtime?
+            'H': 24,  # Gap Category
+            'I': 16,  # ICB NCR
+            'J': 16,  # Forecast NCR
+            'K': 16,  # NCR Δ (€)
+            'L': 18,  # ICB WD
+            'M': 20,  # Forecast WD
+            'N': 16,  # WD Δ (Days)
+            'O': 20,  # ICB Transfer Price
+            'P': 22,  # Forecast Transfer Price
+            'Q': 22,  # Transfer Price Gap (€)
+        }
+        for col_letter, width in col_widths.items():
+            ws.column_dimensions[col_letter].width = width
+
+        ws.freeze_panes = "A3"
+
 
 # ---------------------------------------------------------------------------
 # Flask Routes
@@ -2518,11 +3064,12 @@ def export_excel():
     if export_format not in ("csv", "xlsx"):
         export_format = "xlsx"
 
-    # Whether to include optional columns
+    # Whether to include optional columns & sheets
     include_working_days = request.args.get("include_working_days", "0") in ("1", "true", "yes")
     include_raw_cost = request.args.get("include_raw_cost", "0") in ("1", "true", "yes")
     include_comments = request.args.get("include_comments", "1") in ("1", "true", "yes")
     include_controlling_comments = request.args.get("include_controlling_comments", "1") in ("1", "true", "yes")
+    include_kpi = request.args.get("include_kpi", "1") in ("1", "true", "yes")
     
     ext = "csv" if export_format == "csv" else "xlsx"
 
@@ -2548,6 +3095,7 @@ def export_excel():
                 include_working_days=include_working_days,
                 include_raw_cost=include_raw_cost,
                 include_controlling_comments=include_controlling_comments,
+                include_kpi=include_kpi,
             )
         
         import os
